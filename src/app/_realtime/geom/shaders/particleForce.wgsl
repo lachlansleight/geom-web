@@ -11,6 +11,12 @@ struct CubeTunnelSlice {
     cubeSize: vec4<f32>,
     cubeSpin: vec4<f32>,
     params: vec4<f32>,  // x=cubeCount, y=exists, z=setTime, w=unused
+
+    // Pre-audio base values. setNow and offsetPerSecond write THESE; sliceAudio
+    // derives the live fields above from them every frame. See sliceAudio.wgsl.
+    baseRingRadiusAndColor: vec4<f32>, // offset 128: xyz=color(HSV), w=radius
+    baseCubeSize: vec4<f32>,           // offset 144: xyz=size, w=spread
+    baseCubeSpin: vec4<f32>,           // offset 160: xyz=spin, w=radiusCrunch
 }
 
 struct GeomVertex {

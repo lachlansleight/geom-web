@@ -10,6 +10,9 @@
             "phi": { "center": 0, "amplitude": 20, "period": 35, "phase": 0.5 }
         },
         "geom": {
+            "audioCenterAge": 1.0,
+            "audioTimeScale": 1.5,
+            "audioScrollOffset": 0.0,
             "sliceCount": 1000,
             "cubeCount": 64,
             "saturation": 1.0,
@@ -163,6 +166,9 @@
             "lookRotationHalfLifeSeconds": 0.35
         },
         "geom": {
+            "audioCenterAge": 1.0,
+            "audioTimeScale": 1.5,
+            "audioScrollOffset": 0.0,
             "sliceCount": 1000,
             "cubeCount": 64,
             "saturation": 1.0,
@@ -307,6 +313,9 @@
             "phi": { "center": 0, "amplitude": 20, "period": 35, "phase": 0.5 }
         },
         "geom": {
+            "audioCenterAge": 1.0,
+            "audioTimeScale": 1.5,
+            "audioScrollOffset": 0.0,
             "sliceCount": 1000,
             "cubeCount": 64,
             "saturation": 1.0,

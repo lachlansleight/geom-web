@@ -80,6 +80,11 @@ export const geomMovementScalarDefs: Record<string, ParamDef> = {
     // Hardware max 64 cubes per slice
     cubeCount: { label: "cube count", min: 1, max: 64, step: 1, int: true },
     endCrunchSlices: { label: "end crunch slices", min: 0, max: 200, step: 1, int: true },
+    // Audio playhead (see sliceAudio.wgsl). Slices live ~25s at 60fps, so a
+    // centre age past that puts the whole tunnel on one side of the V.
+    audioCenterAge: { label: "audio centre age (s)", min: 0, max: 25 },
+    audioTimeScale: { label: "audio time scale", min: 0, max: 5 },
+    audioScrollOffset: { label: "audio scroll offset (s)", min: 0, max: 10 },
 };
 
 export const geomMovementVectorDefs: Record<string, Vec3Def> = {
@@ -128,6 +133,28 @@ export const cameraFloorFollowDefs: Record<string, ParamDef> = {
     lookAtAhead: { label: "look-at ahead (unused)", min: 0, max: 30 },
     maxSpeed: { label: "max speed", min: 1, max: 200 },
     lookRotationHalfLifeSeconds: { label: "look rot half-life", min: 0, max: 2 },
+};
+
+// ---------------------------------------------------------------------------
+// Debug tab
+// ---------------------------------------------------------------------------
+/** Slice age the marker rings sit on. Same range as audioCenterAge, which it follows by default. */
+export const nowMarkerAgeDef: ParamDef = { label: "marker age (s)", min: 0, max: 25 };
+
+/** Marker ring shape (config keys, rendered via ConfigSliders). World units. */
+export const nowMarkerShapeDefs: Record<string, ParamDef> = {
+    nowMarkerExtrudeDistance: { label: "extrude distance", min: 0, max: 0.2, decimals: 3 },
+    nowMarkerLength: { label: "ring length (at full flicker)", min: 0, max: 3 },
+};
+
+/** HSL colour of the marker rings — stored in a Vector3 (x=h, y=s, z=l). */
+export const nowMarkerColorDef: Vec3Def = {
+    label: "now marker color (HSL)",
+    axes: [
+        { label: "hue", min: 0, max: 1 },
+        { label: "saturation", min: 0, max: 1 },
+        { label: "lightness", min: 0, max: 1 },
+    ],
 };
 
 // ---------------------------------------------------------------------------

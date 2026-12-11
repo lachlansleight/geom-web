@@ -154,6 +154,13 @@ export default class GeomPatternManager extends RealtimeEntity {
         config.quantiseSaturation = g.quantiseSaturation ?? 0;
         config.quantiseBrightness = g.quantiseBrightness ?? 0;
 
+        // Audio playhead: always-assign so a pattern omitting these keys resets to
+        // the old behaviour (slices frozen at the audio of their birth) rather
+        // than inheriting the previous pattern's scrub.
+        config.audioCenterAge = g.audioCenterAge ?? 0;
+        config.audioTimeScale = g.audioTimeScale ?? 1;
+        config.audioScrollOffset = g.audioScrollOffset ?? 0;
+
         // Particle force field: always-assign with the GeomConfig defaults so
         // patterns that omit these keys don't inherit from the previous pattern.
         config.particleNoiseScale = g.particleNoiseScale ?? 0.3;

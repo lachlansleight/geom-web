@@ -1,12 +1,18 @@
 // Vertex generation compute shader - generates triangle geometry from slices
 
-// CubeTunnelSlice struct - 128 bytes, properly aligned
+// CubeTunnelSlice struct - 176 bytes, properly aligned
 struct CubeTunnelSlice {
     transform: mat4x4<f32>,        // offset 0, 64 bytes
     ringRadiusAndColor: vec4<f32>, // offset 64: xyz=color(HSV), w=radius
     cubeSize: vec4<f32>,           // offset 80: xyz=size, w=spread
     cubeSpin: vec4<f32>,           // offset 96: xyz=spin, w=radiusCrunch
     params: vec4<f32>,             // offset 112: x=cubeCount, y=exists, z=setTime, w=unused
+
+    // Pre-audio base values. setNow and offsetPerSecond write THESE; sliceAudio
+    // derives the live fields above from them every frame. See sliceAudio.wgsl.
+    baseRingRadiusAndColor: vec4<f32>, // offset 128: xyz=color(HSV), w=radius
+    baseCubeSize: vec4<f32>,           // offset 144: xyz=size, w=spread
+    baseCubeSpin: vec4<f32>,           // offset 160: xyz=spin, w=radiusCrunch
 }
 
 // Helper functions to access slice fields

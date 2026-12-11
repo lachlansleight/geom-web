@@ -64,6 +64,28 @@ export interface GeomConfig {
     quantiseHue: number;
     quantiseSaturation: number;
     quantiseBrightness: number;
+    // Audio reactivity (see sliceAudio.wgsl)
+    /** Slice age, in seconds, that reads "now". 0 = slices lock to the audio at their birth. */
+    audioCenterAge: number;
+    /** 1 = history scrolls in lockstep with slice ageing; >1 scrubs faster than the tunnel ages. */
+    audioTimeScale: number;
+    /** Extra seconds of lag applied to every slice on top of the age mapping. */
+    audioScrollOffset: number;
+    /** CPU-side global hue add (the silence-triggered palette shuffle). */
+    audioHueOffset: number;
+    // Debug: rectangular rings collaring each cube of the slice of a given age (see nowMarker.wgsl).
+    // Not part of any pattern, so these survive pattern switches and tweak-panel resets.
+    showNowMarkers: boolean;
+    /** HSL, each component 0-1. */
+    nowMarkerColor: THREE.Vector3;
+    /** true = marker age tracks audioCenterAge, so the ring sits on the slice reading "now". */
+    nowMarkerFollowAudioCenter: boolean;
+    /** Slice age (s) the markers sit on when not following. 0 = the slice setNow is writing. */
+    nowMarkerAge: number;
+    /** How far the rings' outer edge sits outside the cube surface (world units). */
+    nowMarkerExtrudeDistance: number;
+    /** Ring length along the strand at full flicker (world units). */
+    nowMarkerLength: number;
     // Canvas dimensions (passed from parent)
     initialWidth?: number;
     initialHeight?: number;
@@ -120,6 +142,16 @@ const DEFAULT_CONFIG: GeomConfig = {
     quantiseHue: 0,
     quantiseSaturation: 0,
     quantiseBrightness: 0,
+    audioCenterAge: 0,
+    audioTimeScale: 1,
+    audioScrollOffset: 0,
+    audioHueOffset: 0,
+    showNowMarkers: true,
+    nowMarkerColor: new THREE.Vector3(0.4, 0, 1), // white
+    nowMarkerFollowAudioCenter: true,
+    nowMarkerAge: 0,
+    nowMarkerExtrudeDistance: 0.02,
+    nowMarkerLength: 0.4,
 };
 
 export default class GeomContainerEntity extends RealtimeEntity {
@@ -184,20 +216,15 @@ export default class GeomContainerEntity extends RealtimeEntity {
                 }
             }
 
-            this.config.brightness = THREE.MathUtils.clamp(
-                (AudioCapture.instance.flicker - 0.1) / 0.9,
-                0,
-                1
-            );
-            this.config.hue =
-                AudioCapture.instance.pulse * 0.3 + 0.45 + AudioCapture.instance.flicker * 0.1;
-            this.config.hue += this._hueOffset;
-            this.config.hue += AudioCapture.instance.mood
-
-            //TODO: this doesn't work unless we have a final offset CPU-side stage after the pattern stuff to
-            //      change the value sent to the setNow GPU kernel
-            this.config.radius += (AudioCapture.instance.pulse - 0.5) * 0.3;
         }
+
+        // The audio -> parameter mapping itself now lives in the GPU modulation
+        // matrix (see audio/audioModulation.ts), applied per-slice against each
+        // slice's own age rather than baked into config at slice-creation time.
+        // That's what lets radius react at all — it used to be stomped by the
+        // pattern stage before it ever reached setNow. Only the silence-triggered
+        // hue shuffle stays CPU-side, handed down as a global bias.
+        this.config.audioHueOffset = this._hueOffset;
 
         // Pass updated config to the GPU renderer
         this.geomEntity.config = this.config;

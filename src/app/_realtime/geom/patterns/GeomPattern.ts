@@ -127,6 +127,12 @@ export interface GeomPattern {
         quantiseSaturation?: number;
         /** Integer step count for brightness quantisation before HSV→RGB. 0 = off (default). */
         quantiseBrightness?: number;
+        /** Slice age (s) that reads "now" on the audio playhead. 0 = slices lock to the audio at their birth. */
+        audioCenterAge?: number;
+        /** 1 = audio history scrolls in lockstep with slice ageing; >1 scrubs faster than the tunnel ages. */
+        audioTimeScale?: number;
+        /** Extra seconds of lag applied to every slice on top of the age mapping. */
+        audioScrollOffset?: number;
     };
 
     animators: {

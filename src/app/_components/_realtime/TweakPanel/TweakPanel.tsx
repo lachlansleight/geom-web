@@ -6,8 +6,9 @@ import ColorTab from "./tabs/ColorTab";
 import GeomMovementTab from "./tabs/GeomMovementTab";
 import ParticleDissolveTab from "./tabs/ParticleDissolveTab";
 import AnimationTab from "./tabs/AnimationTab";
+import DebugTab from "./tabs/DebugTab";
 
-type TabId = "camera" | "color" | "movement" | "particles" | "animation";
+type TabId = "camera" | "color" | "movement" | "particles" | "animation" | "debug";
 
 const TABS: { id: TabId; label: string }[] = [
     { id: "camera", label: "camera" },
@@ -15,6 +16,7 @@ const TABS: { id: TabId; label: string }[] = [
     { id: "movement", label: "geom movement" },
     { id: "particles", label: "particle dissolve" },
     { id: "animation", label: "animation" },
+    { id: "debug", label: "debug" },
 ];
 
 /**
@@ -91,6 +93,7 @@ const TweakPanel = ({
             {activeTab === "animation" && (
                 <AnimationTab key={seedKey} geomContainer={geomContainer} />
             )}
+            {activeTab === "debug" && <DebugTab key={seedKey} geomContainer={geomContainer} />}
         </div>
     );
 };

@@ -3,6 +3,16 @@ import RealtimeEntity from "_realtime/engine/entities/realtimeEntity";
 import GlobalApp from "_realtime/engine/systems/GlobalApp";
 import FloorProbeService from "_realtime/camera/FloorProbeService";
 import TunnelPolylineService from "./TunnelPolylineService";
+import AudioHistoryService from "./audio/AudioHistoryService";
+import AudioCapture from "_realtime/engine/systems/AudioCapture";
+import {
+    DEFAULT_AUDIO_MODULATION,
+    PASSTHROUGH_MODULATION,
+    flickerToBrightness,
+    packSliceAudioUniforms,
+    SLICE_AUDIO_UNIFORM_BYTES,
+    SLICE_AUDIO_UNIFORM_FLOATS,
+} from "./audio/audioModulation";
 
 // Import shader sources as strings
 import sliceSetNowShader from "./shaders/sliceSetNow.wgsl";
@@ -10,11 +20,13 @@ import sliceTransformPerSecondShader from "./shaders/sliceTransformPerSecond.wgs
 import sliceOffsetPerSecondShader from "./shaders/sliceOffsetPerSecond.wgsl";
 import vertexGenerationShader from "./shaders/vertexGeneration.wgsl";
 import particleForceShader from "./shaders/particleForce.wgsl";
+import sliceAudioShader from "./shaders/sliceAudio.wgsl";
 import geomRenderShader from "./shaders/geomRender.wgsl";
 import bloomShader from "./shaders/bloom.wgsl";
+import nowMarkerShader from "./shaders/nowMarker.wgsl";
 
 // Struct sizes (in bytes) - must match WGSL
-const SLICE_STRUCT_SIZE = 128; // 64 (mat4) + 4 + 12 + 12 + 12 + 4 + 4 + 4 + 4 + 4 + 4 = 128 (padded)
+const SLICE_STRUCT_SIZE = 176; // 128 (transform + live params) + 48 (3 × vec4 pre-audio base)
 const VERTEX_STRUCT_SIZE = 48; // 12 + 12 + 12 + 8 + 4 = 48
 const PARTICLE_STRUCT_SIZE = 32; // 2 × vec4<f32> (offset, velocity)
 const TRIANGLES_PER_SLICE = 512; // 64 cubes × 4 faces × 2 tris
@@ -22,6 +34,27 @@ const TRIANGLES_PER_SLICE = 512; // 64 cubes × 4 faces × 2 tris
 // HDR scene + bloom chain render target format
 const HDR_FORMAT: GPUTextureFormat = "rgba16float";
 const BLOOM_BLUR_PASSES = 4;
+
+// Marker rings: 12 quads (4 outer walls + 2 × 4 end-cap quads) × 6 verts — must match nowMarker.wgsl
+const NOW_MARKER_VERTEX_COUNT = 12 * 6;
+/** Marker ring length at zero flicker, as a fraction of its full (flicker = 1) length. */
+const NOW_MARKER_MIN_LENGTH_SCALE = 0.25;
+const MAX_CUBES_PER_SLICE = 64;
+
+/** HSL (all components 0-1, hue wraps) → RGB triple written into `out` at `offset`. */
+function writeHslAsRgb(hsl: THREE.Vector3, out: Float32Array, offset: number): void {
+    const h = ((hsl.x % 1) + 1) % 1;
+    const s = Math.min(1, Math.max(0, hsl.y));
+    const l = Math.min(1, Math.max(0, hsl.z));
+    const a = s * Math.min(l, 1 - l);
+    const channel = (n: number) => {
+        const k = (n + h * 12) % 12;
+        return l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+    };
+    out[offset + 0] = channel(0);
+    out[offset + 1] = channel(8);
+    out[offset + 2] = channel(4);
+}
 
 export interface GeomConfig {
     sliceCount: number;
@@ -81,6 +114,27 @@ export interface GeomConfig {
     quantiseHue: number;
     quantiseSaturation: number;
     quantiseBrightness: number;
+    // Audio reactivity (see sliceAudio.wgsl)
+    /** Slice age, in seconds, that reads "now". 0 = slices lock to the audio at their birth. */
+    audioCenterAge: number;
+    /** 1 = history scrolls in lockstep with slice ageing; >1 scrubs faster than the tunnel ages. */
+    audioTimeScale: number;
+    /** Extra seconds of lag applied to every slice on top of the age mapping. */
+    audioScrollOffset: number;
+    /** CPU-side global hue add (the silence-triggered palette shuffle). */
+    audioHueOffset: number;
+    // Debug: rectangular rings collaring each cube of the slice of a given age (see nowMarker.wgsl)
+    showNowMarkers: boolean;
+    /** HSL, each component 0-1. */
+    nowMarkerColor: THREE.Vector3;
+    /** true = marker age tracks audioCenterAge, so the ring sits on the slice reading "now". */
+    nowMarkerFollowAudioCenter: boolean;
+    /** Slice age (s) the markers sit on when not following. 0 = the slice setNow is writing. */
+    nowMarkerAge: number;
+    /** How far the rings' outer edge sits outside the cube surface (world units). */
+    nowMarkerExtrudeDistance: number;
+    /** Ring length along the strand at full flicker (world units). */
+    nowMarkerLength: number;
     // Canvas dimensions (passed from parent)
     initialWidth?: number;
     initialHeight?: number;
@@ -137,6 +191,16 @@ const DEFAULT_CONFIG: GeomConfig = {
     quantiseHue: 0,
     quantiseSaturation: 0,
     quantiseBrightness: 0,
+    audioCenterAge: 0,
+    audioTimeScale: 1,
+    audioScrollOffset: 0,
+    audioHueOffset: 0,
+    showNowMarkers: true,
+    nowMarkerColor: new THREE.Vector3(0.4, 0, 1), // white
+    nowMarkerFollowAudioCenter: true,
+    nowMarkerAge: 0,
+    nowMarkerExtrudeDistance: 0.02,
+    nowMarkerLength: 0.4,
 };
 
 export default class GeomEntity extends RealtimeEntity {
@@ -159,6 +223,7 @@ export default class GeomEntity extends RealtimeEntity {
     private offsetPerSecondPipeline: GPUComputePipeline | null = null;
     private vertexGenPipeline: GPUComputePipeline | null = null;
     private particleForcePipeline: GPUComputePipeline | null = null;
+    private sliceAudioPipeline: GPUComputePipeline | null = null;
 
     // Render pipeline
     private renderPipeline: GPURenderPipeline | null = null;
@@ -182,6 +247,15 @@ export default class GeomEntity extends RealtimeEntity {
     private blurBindGroups: GPUBindGroup[] = [];
     private compositeBindGroup: GPUBindGroup | null = null;
 
+    // Marker rings (debug reference collaring the cubes of the slice of a given age)
+    private nowMarkerPipeline: GPURenderPipeline | null = null;
+    private nowMarkerUniformBuffer: GPUBuffer | null = null;
+    private nowMarkerBindGroup: GPUBindGroup | null = null;
+    private nowMarkerScratch = new Float32Array(32);
+    private nowMarkerScratchU32 = new Uint32Array(this.nowMarkerScratch.buffer);
+    /** CPU mirror of each slice's setTime (params.z), so a slice can be found by age without a readback. */
+    private sliceSetTimes = new Float64Array(0);
+
     // Uniform buffers
     private setNowUniformBuffer: GPUBuffer | null = null;
     private transformPerSecondUniformBuffer: GPUBuffer | null = null;
@@ -189,6 +263,7 @@ export default class GeomEntity extends RealtimeEntity {
     private vertexGenUniformBuffer: GPUBuffer | null = null;
     private particleForceUniformBuffer: GPUBuffer | null = null;
     private renderUniformBuffer: GPUBuffer | null = null;
+    private sliceAudioUniformBuffer: GPUBuffer | null = null;
 
     // Bind groups
     private setNowBindGroup: GPUBindGroup | null = null;
@@ -197,6 +272,11 @@ export default class GeomEntity extends RealtimeEntity {
     private vertexGenBindGroup: GPUBindGroup | null = null;
     private particleForceBindGroup: GPUBindGroup | null = null;
     private renderBindGroup: GPUBindGroup | null = null;
+    private sliceAudioBindGroup: GPUBindGroup | null = null;
+
+    // Rolling audio history + its age-ordered copy, sampled per-slice by sliceAudio.
+    private _audioHistory: AudioHistoryService | null = null;
+    private sliceAudioScratch = new Float32Array(SLICE_AUDIO_UNIFORM_FLOATS);
 
     // Floor probe (CPU-readable XY/radius for the slice closest to a target Z)
     private _floorProbe: FloorProbeService | null = null;
@@ -266,6 +346,10 @@ export default class GeomEntity extends RealtimeEntity {
 
         // Create buffers
         this.createBuffers();
+
+        // Audio history (must exist before bind groups — sliceAudio binds its
+        // processed buffer)
+        this._audioHistory = new AudioHistoryService(this.device);
 
         // Create pipelines
         await this.createComputePipelines();
@@ -485,7 +569,21 @@ export default class GeomEntity extends RealtimeEntity {
             usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
         });
 
+        this.sliceAudioUniformBuffer = this.device.createBuffer({
+            size: SLICE_AUDIO_UNIFORM_BYTES,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
+
         this.renderUniformBuffer = this.device.createBuffer({
+            size: 128,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
+
+        this.sliceSetTimes = new Float64Array(sliceCount);
+
+        // Marker uniforms: viewProjection mat4 + colour/blend vec4 + slice ids vec4<u32>
+        // + params vec4 + cubeRotate vec4
+        this.nowMarkerUniformBuffer = this.device.createBuffer({
             size: 128,
             usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
         });
@@ -572,6 +670,18 @@ export default class GeomEntity extends RealtimeEntity {
             },
         });
 
+        // SliceAudio pipeline (runs after offsetPerSecond, before vertexGen)
+        const sliceAudioModule = this.device.createShaderModule({
+            code: sliceAudioShader,
+        });
+        this.sliceAudioPipeline = this.device.createComputePipeline({
+            layout: "auto",
+            compute: {
+                module: sliceAudioModule,
+                entryPoint: "main",
+            },
+        });
+
         // VertexGeneration pipeline
         const vertexGenModule = this.device.createShaderModule({
             code: vertexGenerationShader,
@@ -636,6 +746,32 @@ export default class GeomEntity extends RealtimeEntity {
             primitive: {
                 topology: "triangle-list" as GPUPrimitiveTopology,
                 cullMode: "none" as GPUCullMode, // Disable culling to debug gap issue
+            },
+            depthStencil: {
+                depthWriteEnabled: true,
+                depthCompare: "less" as GPUCompareFunction,
+                format: "depth24plus" as GPUTextureFormat,
+            },
+        });
+
+        // Marker rings — drawn in the same HDR pass as the tunnel, so they
+        // depth-test against it and pick up bloom like everything else. (At
+        // ages > 0 that means the slice's own cubes can cover them; that's
+        // intended — they're a 3D reference, not an overlay.)
+        const nowMarkerModule = this.device.createShaderModule({
+            code: nowMarkerShader,
+        });
+        this.nowMarkerPipeline = this.device.createRenderPipeline({
+            layout: "auto",
+            vertex: { module: nowMarkerModule, entryPoint: "vertexMain" },
+            fragment: {
+                module: nowMarkerModule,
+                entryPoint: "fragmentMain",
+                targets: [{ format: HDR_FORMAT }],
+            },
+            primitive: {
+                topology: "triangle-list" as GPUPrimitiveTopology,
+                cullMode: "none" as GPUCullMode,
             },
             depthStencil: {
                 depthWriteEnabled: true,
@@ -768,6 +904,22 @@ export default class GeomEntity extends RealtimeEntity {
         }
 
         // VertexGen bind group
+        if (
+            this.sliceAudioPipeline &&
+            this.sliceAudioUniformBuffer &&
+            this.sliceBuffer &&
+            this._audioHistory
+        ) {
+            this.sliceAudioBindGroup = this.device.createBindGroup({
+                layout: this.sliceAudioPipeline.getBindGroupLayout(0),
+                entries: [
+                    { binding: 0, resource: { buffer: this.sliceBuffer } },
+                    { binding: 1, resource: { buffer: this._audioHistory.processedBuffer } },
+                    { binding: 2, resource: { buffer: this.sliceAudioUniformBuffer } },
+                ],
+            });
+        }
+
         if (this.vertexGenPipeline && this.vertexGenUniformBuffer) {
             this.vertexGenBindGroup = this.device.createBindGroup({
                 layout: this.vertexGenPipeline.getBindGroupLayout(0),
@@ -803,6 +955,18 @@ export default class GeomEntity extends RealtimeEntity {
             });
         }
 
+        // Marker bind group — reads slice transforms + pre-audio base fields
+        // straight out of the slice buffer.
+        if (this.nowMarkerPipeline && this.nowMarkerUniformBuffer) {
+            this.nowMarkerBindGroup = this.device.createBindGroup({
+                layout: this.nowMarkerPipeline.getBindGroupLayout(0),
+                entries: [
+                    { binding: 0, resource: { buffer: this.nowMarkerUniformBuffer } },
+                    { binding: 1, resource: { buffer: this.sliceBuffer } },
+                ],
+            });
+        }
+
         this.createBloomBindGroups();
     }
 
@@ -812,12 +976,15 @@ export default class GeomEntity extends RealtimeEntity {
         const sliceCount = this.config.sliceCount;
         const sliceData = new Float32Array(sliceCount * (SLICE_STRUCT_SIZE / 4));
 
-        // New struct layout (128 bytes = 32 floats per slice):
+        // Struct layout (176 bytes = 44 floats per slice):
         // offset 0-15: transform mat4x4 (16 floats)
         // offset 16-19: ringRadiusAndColor vec4 (xyz=HSV, w=radius)
         // offset 20-23: cubeSize vec4 (xyz=size, w=spread)
         // offset 24-27: cubeSpin vec4 (xyz=spin, w=radiusCrunch)
         // offset 28-31: params vec4 (x=cubeCount, y=exists, z=setTime, w=unused)
+        // offset 32-35: baseRingRadiusAndColor vec4  (pre-audio, see sliceAudio.wgsl)
+        // offset 36-39: baseCubeSize vec4
+        // offset 40-43: baseCubeSpin vec4
 
         for (let i = 0; i < sliceCount; i++) {
             const offset = i * (SLICE_STRUCT_SIZE / 4);
@@ -846,6 +1013,19 @@ export default class GeomEntity extends RealtimeEntity {
             sliceData[offset + 29] = 1; // exists = 1 (pre-fill buffer to avoid gap)
             sliceData[offset + 30] = 0; // setTime
             sliceData[offset + 31] = 0; // unused
+            // Bases mirror the live values above
+            sliceData[offset + 32] = 0; // hue
+            sliceData[offset + 33] = 1; // saturation
+            sliceData[offset + 34] = 1; // brightness
+            sliceData[offset + 35] = 0; // radius
+            sliceData[offset + 36] = 1;
+            sliceData[offset + 37] = 1;
+            sliceData[offset + 38] = 1;
+            sliceData[offset + 39] = 1; // spread
+            sliceData[offset + 40] = 0;
+            sliceData[offset + 41] = 0;
+            sliceData[offset + 42] = 0;
+            sliceData[offset + 43] = 1; // radiusCrunch
         }
 
         this.device.queue.writeBuffer(this.sliceBuffer, 0, sliceData);
@@ -857,12 +1037,16 @@ export default class GeomEntity extends RealtimeEntity {
         this.time = time;
         this.frameCount++;
 
+        // Append this frame's audio reading to the rolling history
+        this._audioHistory?.update(deltaTime);
+
         // Update uniforms and dispatch compute shaders
         this.updateSetNowUniforms(deltaTime);
         this.updateTransformPerSecondUniforms(deltaTime);
         this.updateOffsetPerSecondUniforms(deltaTime);
         this.updateVertexGenUniforms();
         this.updateParticleForceUniforms(deltaTime);
+        this.updateSliceAudioUniforms();
 
         // Dispatch compute shaders
         this.dispatchCompute();
@@ -941,6 +1125,11 @@ export default class GeomEntity extends RealtimeEntity {
 
         this.device.queue.writeBuffer(this.setNowUniformBuffer, 0, data);
 
+        // Mirror the setTime the shader stamps on this slice (params.z)
+        if (this.currentSlice < this.sliceSetTimes.length) {
+            this.sliceSetTimes[this.currentSlice] = this.time;
+        }
+
         // Debug: log uniform data on first few frames
         if (this.debugMode && this.frameCount <= 3) {
             console.log("=== SET NOW UNIFORMS (frame " + this.frameCount + ") ===");
@@ -953,6 +1142,51 @@ export default class GeomEntity extends RealtimeEntity {
             console.log("cubeCount:", data[29]);
             console.log("time:", data[30]);
         }
+    }
+
+    /**
+     * Find the two slices bracketing `age` seconds (walking back from the
+     * current slice, which is age 0) and write them into the marker uniform
+     * scratch: slice ids at u32[20..21], blend factor at f32[19].
+     *
+     * The pair is two DIFFERENT neighbouring slices whenever a second one
+     * exists — at age 0 (current + previous, blend 0) and when clamped to the
+     * oldest slice that has been set (blend 1) — because the shader also takes
+     * the strand direction from them.
+     */
+    private resolveNowMarkerSlices(age: number): void {
+        const times = this.sliceSetTimes;
+        // Same wrap point the auto-slice advance uses
+        const wrap = Math.max(1, Math.floor(this.config.sliceCount * 0.75));
+        const targetAge = Math.max(0, age);
+
+        // The pair starts as (current, current) and slides back a slice at a time
+        let younger = this.currentSlice;
+        let youngerAge = 0;
+        let older = younger;
+        let olderAge = 0;
+
+        for (let step = 1; step < wrap; step++) {
+            const candidate = (((this.currentSlice - step) % wrap) + wrap) % wrap;
+            const setTime = candidate < times.length ? times[candidate] : 0;
+            if (!(setTime > 0)) break; // never set — nothing older exists yet
+            const candidateAge = this.time - setTime;
+            if (candidateAge < olderAge) break; // stale entry (slice count changed)
+            younger = older;
+            youngerAge = olderAge;
+            older = candidate;
+            olderAge = candidateAge;
+            if (olderAge >= targetAge) break;
+        }
+
+        const span = olderAge - youngerAge;
+        const blend = span > 0 ? Math.min(1, Math.max(0, (targetAge - youngerAge) / span)) : 0;
+
+        this.nowMarkerScratch[19] = blend;
+        this.nowMarkerScratchU32[20] = younger;
+        this.nowMarkerScratchU32[21] = older;
+        this.nowMarkerScratchU32[22] = 0;
+        this.nowMarkerScratchU32[23] = 0;
     }
 
     private updateTransformPerSecondUniforms(deltaTime: number): void {
@@ -1110,6 +1344,33 @@ export default class GeomEntity extends RealtimeEntity {
         this.device.queue.writeBuffer(this.particleForceUniformBuffer, 0, data);
     }
 
+    private updateSliceAudioUniforms(): void {
+        if (!this.device || !this.sliceAudioUniformBuffer || !this._audioHistory) return;
+
+        // With capture off there is nothing meaningful in the history, so every
+        // target falls back to a pure pass-through of its base — the pass still
+        // has to run, because the live fields are fully derived and would
+        // otherwise never pick up offsetPerSecond's drift.
+        const audioActive = AudioCapture.instance.active;
+
+        const data = packSliceAudioUniforms(
+            {
+                centerAge: this.config.audioCenterAge,
+                timeScale: this.config.audioTimeScale,
+                scrollOffset: this.config.audioScrollOffset,
+                time: this.time,
+                sliceCount: this.config.sliceCount,
+                historyLength: this._audioHistory.historyLength,
+                sampleRate: this._audioHistory.sampleRate,
+                modulation: audioActive ? DEFAULT_AUDIO_MODULATION : PASSTHROUGH_MODULATION,
+                biasOffsets: audioActive ? { hue: this.config.audioHueOffset } : undefined,
+            },
+            this.sliceAudioScratch
+        );
+
+        this.device.queue.writeBuffer(this.sliceAudioUniformBuffer, 0, data);
+    }
+
     private dispatchCompute(): void {
         if (!this.device) return;
 
@@ -1138,6 +1399,21 @@ export default class GeomEntity extends RealtimeEntity {
             const pass = commandEncoder.beginComputePass();
             pass.setPipeline(this.offsetPerSecondPipeline);
             pass.setBindGroup(0, this.offsetPerSecondBindGroup);
+            pass.dispatchWorkgroups(Math.ceil(this.config.sliceCount / 256));
+            pass.end();
+        }
+
+        // Audio history: rebuild the age-ordered copy from the raw ring.
+        this._audioHistory?.dispatch(commandEncoder);
+
+        // SliceAudio - derives the live slice fields from their pre-audio bases.
+        // Must run after offsetPerSecond (which drifts the bases) and before
+        // vertexGen / floorProbe / tunnelPolyline, all of which read live fields
+        // — the floor probe in particular reads the audio-modulated radius.
+        if (this.sliceAudioPipeline && this.sliceAudioBindGroup) {
+            const pass = commandEncoder.beginComputePass();
+            pass.setPipeline(this.sliceAudioPipeline);
+            pass.setBindGroup(0, this.sliceAudioBindGroup);
             pass.dispatchWorkgroups(Math.ceil(this.config.sliceCount / 256));
             pass.end();
         }
@@ -1242,6 +1518,53 @@ export default class GeomEntity extends RealtimeEntity {
 
         this.device.queue.writeBuffer(this.renderUniformBuffer, 0, renderData);
 
+        // Marker uniforms: viewProjection (16) + colour/blend (4) + slice ids (4 × u32)
+        // + params (4) + cubeRotate (4)
+        const drawNowMarkers =
+            this.config.showNowMarkers &&
+            !!this.nowMarkerPipeline &&
+            !!this.nowMarkerBindGroup &&
+            !!this.nowMarkerUniformBuffer;
+        if (drawNowMarkers) {
+            const markerData = this.nowMarkerScratch;
+            viewProjMatrix.toArray(markerData, 0);
+            writeHslAsRgb(this.config.nowMarkerColor, markerData, 16);
+
+            // Pulse with the current flicker, on the same curve that sets the
+            // slices' brightness: 0 = black and short, 1 = full colour and
+            // length. With capture off the tunnel passes its base through
+            // unmodulated, so the markers stay at full too.
+            const audio = AudioCapture.instance;
+            const level = audio.active
+                ? Math.min(1, Math.max(0, flickerToBrightness(audio.flicker)))
+                : 1;
+            markerData[16] *= level;
+            markerData[17] *= level;
+            markerData[18] *= level;
+            // params: x=ring length (flicker-scaled), y=extrudeDistance, zw=unused
+            markerData[24] =
+                this.config.nowMarkerLength *
+                (NOW_MARKER_MIN_LENGTH_SCALE + (1 - NOW_MARKER_MIN_LENGTH_SCALE) * level);
+            markerData[25] = this.config.nowMarkerExtrudeDistance;
+            markerData[26] = 0;
+            markerData[27] = 0;
+            // cubeRotate: xyz=cubeRotateAmount — the rings rebuild each cube's
+            // cross-section, so they need the same value vertexGen gets
+            markerData[28] = this.config.cubeRotateAmount.x;
+            markerData[29] = this.config.cubeRotateAmount.y;
+            markerData[30] = this.config.cubeRotateAmount.z;
+            markerData[31] = 0;
+
+            // Following the audio centre puts the ring on the slice whose age
+            // maps to offset 0 in sliceAudio's V-shaped playhead.
+            this.resolveNowMarkerSlices(
+                this.config.nowMarkerFollowAudioCenter
+                    ? this.config.audioCenterAge
+                    : this.config.nowMarkerAge
+            );
+            this.device.queue.writeBuffer(this.nowMarkerUniformBuffer!, 0, markerData);
+        }
+
         // Bloom params: x=threshold, y=softKnee, z=intensity, w=blurOffset
         const threshold = this.config.bloomThreshold;
         this.device.queue.writeBuffer(
@@ -1281,6 +1604,14 @@ export default class GeomEntity extends RealtimeEntity {
         // Draw all vertices
         const vertexCount = this.config.sliceCount * 64 * 24;
         renderPass.draw(vertexCount);
+
+        // One marker ring per cube of the marked slice. Always draws the
+        // max — the shader clips instances beyond that slice's own cube count.
+        if (drawNowMarkers) {
+            renderPass.setPipeline(this.nowMarkerPipeline!);
+            renderPass.setBindGroup(0, this.nowMarkerBindGroup!);
+            renderPass.draw(NOW_MARKER_VERTEX_COUNT, MAX_CUBES_PER_SLICE);
+        }
 
         renderPass.end();
 
@@ -1528,6 +1859,8 @@ export default class GeomEntity extends RealtimeEntity {
         // Clean up WebGPU resources
         this._floorProbe?.destroy();
         this._tunnelPolyline?.destroy();
+        this._audioHistory?.destroy();
+        this.sliceAudioUniformBuffer?.destroy();
         this.sliceBuffer?.destroy();
         this.vertexBuffer?.destroy();
         this.particleBuffer?.destroy();
@@ -1543,6 +1876,7 @@ export default class GeomEntity extends RealtimeEntity {
         this.bloomTextureB?.destroy();
         this.brightPassUniformBuffer?.destroy();
         this.compositeUniformBuffer?.destroy();
+        this.nowMarkerUniformBuffer?.destroy();
         for (const buffer of this.blurOffsetBuffers) {
             buffer.destroy();
         }

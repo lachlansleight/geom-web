@@ -1,12 +1,18 @@
 // Offset slice parameters per second compute shader
 
-// CubeTunnelSlice struct - 128 bytes, properly aligned
+// CubeTunnelSlice struct - 176 bytes, properly aligned
 struct CubeTunnelSlice {
     transform: mat4x4<f32>,        // offset 0, 64 bytes
     ringRadiusAndColor: vec4<f32>, // offset 64: xyz=color(HSV), w=radius
     cubeSize: vec4<f32>,           // offset 80: xyz=size, w=spread
     cubeSpin: vec4<f32>,           // offset 96: xyz=spin, w=radiusCrunch
     params: vec4<f32>,             // offset 112: x=cubeCount, y=exists, z=setTime, w=unused
+
+    // Pre-audio base values. setNow and offsetPerSecond write THESE; sliceAudio
+    // derives the live fields above from them every frame. See sliceAudio.wgsl.
+    baseRingRadiusAndColor: vec4<f32>, // offset 128: xyz=color(HSV), w=radius
+    baseCubeSize: vec4<f32>,           // offset 144: xyz=size, w=spread
+    baseCubeSpin: vec4<f32>,           // offset 160: xyz=spin, w=radiusCrunch
 }
 
 struct OffsetPerSecondUniforms {
@@ -42,29 +48,27 @@ fn main(@builtin(global_invocation_id) globalId: vec3<u32>) {
 
     var slice = sliceBuffer[sliceId];
 
-    // Apply per-second offsets using new struct layout:
-    // ringRadiusAndColor: xyz=color(HSV), w=radius
-    // cubeSize: xyz=size, w=spread
-    // cubeSpin: xyz=spin, w=radiusCrunch
+    // Apply per-second offsets to the PRE-audio base values. sliceAudio derives
+    // the live fields from these afterwards, so drifting the live fields here
+    // would just be overwritten.
+    //   baseRingRadiusAndColor: xyz=color(HSV), w=radius
+    //   baseCubeSize:           xyz=size,       w=spread
+    //   baseCubeSpin:           xyz=spin,       w=radiusCrunch
 
-    // Update radius (w component)
-    slice.ringRadiusAndColor.w = max(0.0, slice.ringRadiusAndColor.w + uniforms.deltaTime * uniforms.offsetRadiusPerSecond);
-    // Update color (xyz components)
-    slice.ringRadiusAndColor = vec4<f32>(
-        slice.ringRadiusAndColor.xyz + uniforms.deltaTime * uniforms.offsetColorPerSecond,
-        slice.ringRadiusAndColor.w
+    slice.baseRingRadiusAndColor = vec4<f32>(
+        slice.baseRingRadiusAndColor.xyz + uniforms.deltaTime * uniforms.offsetColorPerSecond,
+        max(0.0, slice.baseRingRadiusAndColor.w + uniforms.deltaTime * uniforms.offsetRadiusPerSecond)
     );
-    // Update size (xyz) and spread (w)
-    slice.cubeSize = vec4<f32>(
-        max(0.0, slice.cubeSize.x + uniforms.deltaTime * uniforms.offsetSizePerSecond.x),
-        max(0.0, slice.cubeSize.y + uniforms.deltaTime * uniforms.offsetSizePerSecond.y),
-        max(0.0, slice.cubeSize.z + uniforms.deltaTime * uniforms.offsetSizePerSecond.z),
-        slice.cubeSize.w + uniforms.deltaTime * uniforms.offsetSpreadPerSecond
+    slice.baseCubeSize = vec4<f32>(
+        max(0.0, slice.baseCubeSize.x + uniforms.deltaTime * uniforms.offsetSizePerSecond.x),
+        max(0.0, slice.baseCubeSize.y + uniforms.deltaTime * uniforms.offsetSizePerSecond.y),
+        max(0.0, slice.baseCubeSize.z + uniforms.deltaTime * uniforms.offsetSizePerSecond.z),
+        slice.baseCubeSize.w + uniforms.deltaTime * uniforms.offsetSpreadPerSecond
     );
-    // Update spin (xyz), radiusCrunch (w) stays the same
-    slice.cubeSpin = vec4<f32>(
-        slice.cubeSpin.xyz + uniforms.deltaTime * uniforms.offsetSpinPerSecond,
-        slice.cubeSpin.w
+    // radiusCrunch (w) stays the same
+    slice.baseCubeSpin = vec4<f32>(
+        slice.baseCubeSpin.xyz + uniforms.deltaTime * uniforms.offsetSpinPerSecond,
+        slice.baseCubeSpin.w
     );
 
     sliceBuffer[sliceId] = slice;
